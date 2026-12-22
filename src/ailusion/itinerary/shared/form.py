@@ -8,6 +8,7 @@ Mỗi ô form đúng bảng "Bước 1" của trang thiết kế. Ô nào trốn
 from __future__ import annotations
 
 from datetime import date, timedelta
+from functools import lru_cache
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -234,6 +235,11 @@ AFTERNOON_FROM = "13:00"
 
 def required_meals(day_start: str, day_end: str) -> list[str]:
     """Các bữa bắt buộc của một ngày theo giờ bắt đầu (giờ dậy / giờ tới) và giờ kết thúc."""
+    return list(_required_meals(day_start, day_end))
+
+
+@lru_cache(maxsize=1024)
+def _required_meals(day_start: str, day_end: str) -> tuple[str, ...]:
     a, b = to_minutes(day_start), to_minutes(day_end)
 
     def overlap(window: tuple[str, str]) -> int:
@@ -249,23 +255,25 @@ def required_meals(day_start: str, day_end: str) -> list[str]:
         out.append("trưa")
     if covers(DINNER, DINNER):
         out.append("tối")
-    return out
+    return tuple(out)
 
 
 def busy_meals(window: Any) -> set[str]:
     """Bữa có giờ bận / dự tiệc phủ ít nhất MEAL_MIN_OVERLAP phút của khung giờ ăn (`DayWindow`):
     ăn ở đó / quanh đó (tiệc cưới từ 16:45), không xếp quán, không bắt "có quán ăn"."""
-    busy = [
-        (to_minutes(a), to_minutes(b))
-        for a, b in (s.split("–") for s in [*window.blocked_slots, *window.meal_only_slots])
-    ]
-    return {
+    return set(_busy_meals((*window.blocked_slots, *window.meal_only_slots)))
+
+
+@lru_cache(maxsize=1024)
+def _busy_meals(slots: tuple[str, ...]) -> frozenset[str]:
+    busy = [(to_minutes(a), to_minutes(b)) for a, b in (s.split("–") for s in slots)]
+    return frozenset(
         name
         for name, (m0, m1) in MEALS.items()
         if any(
             min(b1, to_minutes(m1)) - max(b0, to_minutes(m0)) >= MEAL_MIN_OVERLAP for b0, b1 in busy
         )
-    }
+    )
 
 
 def needed_meals(window: Any) -> set[str]:
@@ -487,6 +495,7 @@ class TripForm(BaseModel):
         return "motorcycle" if self.travel_mode == "motorbike" else "car"
 
 
+@lru_cache(maxsize=4096)  # gọi hàng triệu lần mỗi lộ trình (bước chạy thử)
 def to_minutes(hhmm: str) -> int:
     h, m = hhmm.split(":")
     return int(h) * 60 + int(m)

@@ -11,9 +11,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import heapq
 import math
+from collections.abc import Callable, Iterable
+from functools import lru_cache
 from itertools import combinations, permutations
 
 from ..agents.planner import (
@@ -86,14 +89,14 @@ from .score import estimate_minutes
 
 MEAL_WAIT_MAX = 45  # tới quán sớm hơn giờ ăn tối đa ngần này phút thì chờ (số tạm, "tu_dat")
 # Mốc (giờ đẹp) của từng bữa, theo khung giờ ăn `MEALS`.
+MEAL_MINUTES = {n: (to_minutes(a), to_minutes(b)) for n, (a, b) in MEALS.items()}
 MEAL_TARGETS = {"sáng": BREAKFAST_TARGET, "trưa": LUNCH_TARGET, "tối": DINNER}
 
 
+@lru_cache(maxsize=4096)
 def meal_of(minute: int) -> str | None:
     """Khung giờ ăn chứa phút này ("sáng" / "trưa" / "tối"), ngoài mọi khung thì None."""
-    return next(
-        (n for n, (a, b) in MEALS.items() if to_minutes(a) <= minute <= to_minutes(b)), None
-    )
+    return next((n for n, (a, b) in MEAL_MINUTES.items() if a <= minute <= b), None)
 
 
 # Chờ mở cửa / chờ hết giờ nghỉ lâu hơn ngần này phút là lỗi (VD tới chợ đêm 13:48, chờ 270 phút).
@@ -529,6 +532,18 @@ def rest_spot(
     """Chỗ nghỉ trưa sau quán `lunch` -> (STAY hoặc place_id, phút đi tới). stay: về chỗ ở; cafe /
     hotel: chỗ loại đó gần quán trưa nhất (≤ NAP_SPOT_KM, sao cao trước); auto: chỗ ở cách quán
     trưa ≤ NAP_HOME_MAX phút thì về, xa hơn thì quán cà phê gần đó. Không có chỗ hợp thì về."""
+    cache = _SPOTS.get()
+    key = (lunch.place_id, mode)
+    if cache is None:
+        return _rest_spot(lunch, places, matrix, mode)
+    if key not in cache:
+        cache[key] = _rest_spot(lunch, places, matrix, mode)
+    return cache[key]
+
+
+def _rest_spot(
+    lunch: Place, places: dict[str, Place], matrix: dict[tuple[str, str], float], mode: str
+) -> tuple[str, int]:
     home = round(matrix.get((lunch.place_id, STAY)) or 0)
     if mode == "stay" or (mode == "auto" and home <= NAP_HOME_MAX):
         return STAY, home
@@ -556,6 +571,26 @@ def place_meals(
     (và thêm 1 quán dự phòng của ngày khi thiếu bữa, hoặc bỏ bớt quán thừa), chọn cách ít lỗi
     giờ ăn nhất -> ít lỗi khác -> ít ngồi xe. Planner chỉ cần chọn chỗ, không phải canh giờ ăn.
     Đổi `plan.stops` tại chỗ; trả True nếu có đổi."""
+    cache = _MEALS.get()
+    key = (plan.day, plan.leave_stay, tuple(plan.stops), tuple(spare_meals))
+    best = cache.get(key) if cache is not None else None
+    if best is None:
+        best = tuple(_best_meals(plan, places, matrix, window, spare_meals))
+        if cache is not None:
+            cache[key] = best
+    changed = list(best) != plan.stops
+    plan.stops = list(best)
+    return changed
+
+
+def _best_meals(
+    plan: DayPlan,
+    places: dict[str, Place],
+    matrix: dict[tuple[str, str], float],
+    window: DayWindow,
+    spare_meals: list[str],
+) -> list[str]:
+    """Thứ tự chỗ tốt nhất sau khi đặt lại quán (xem `place_meals`); không đổi `plan`."""
     visits = [s for s in plan.stops if places[s].kind != "meal"]
     meals = [s for s in plan.stops if places[s].kind == "meal"]
     eaten_wanted = {places[k].wanted for k in meals if places[k].wanted}
@@ -593,22 +628,27 @@ def place_meals(
         # Trần theo từng bộ quán: không thì bộ đầu đã chạm trần, bộ có quán bù bữa không được thử.
         candidates += _insertions(visits, chosen)[:MAX_ORDERINGS_PER_SET]
 
-    def head(stops: list[str]) -> tuple[tuple[int, ...], int]:
-        """Ít lỗi giờ ăn -> ít lỗi khác -> ít bỏ quán Planner chọn -> ít thêm quán -> ít bữa cùng
-        loại món; sau đó (vòng 2) ít lỗi giờ ăn khi ở lâu -> về sớm. Bỏ quán là cách cuối cùng,
-        không phải để về sớm hơn. Trả (5 tiêu chí đầu, giờ về)."""
+    planned, spare_set = set(meals), {m for c in meal_sets for m in c}
+
+    def changes(stops: list[str]) -> tuple[int, int, int]:
+        """Phần tiêu chí biết ngay, không cần chạy thử: số quán Planner chọn bị bỏ, số quán thêm,
+        số bữa trùng loại món."""
+        eaten = [m for m in stops if m in spare_set]
+        kinds = {places[m].group for m in eaten}
+        dropped = len(planned.difference(eaten))
+        return dropped, sum(m not in planned for m in eaten), len(eaten) - len(kinds)
+
+    def head(stops: list[str]) -> tuple[tuple[int, int, int], int]:
+        """Ít lỗi giờ ăn -> ít lỗi khác -> ít xếp chỗ buổi tối trước bữa tối; rồi tới `changes`
+        (ít bỏ quán Planner chọn -> ít thêm quán -> ít bữa cùng loại món); sau đó (vòng 2) ít lỗi
+        giờ ăn khi ở lâu -> về sớm. Bỏ quán là cách cuối cùng, không phải để về sớm hơn. Trả (3
+        tiêu chí đầu, giờ về)."""
         trial = DayPlan(id=plan.id, day=plan.day, leave_stay=plan.leave_stay, stops=stops)
         run = simulate(trial, places, matrix, window, [], long_stay=False)
-        dropped = sum(m not in stops for m in meals)
-        added = sum(m not in meals for m in stops if places[m].kind == "meal")
-        kinds = [places[m].group for m in stops if places[m].kind == "meal"]
         return (
             sum(map(is_meal_issue, run.issues)),
             len(run.issues),
             len(evening_after_dinner(trial, run.stops, places)),
-            dropped,
-            added,
-            len(kinds) - len(set(kinds)),
         ), run.back
 
     def long_meal_issues(stops: list[str]) -> int:
@@ -618,13 +658,22 @@ def place_meals(
     # Vòng 2 (chạy thử ở lâu) chỉ cho các cách hoà nhau ở mọi tiêu chí trước: cùng kết quả với
     # chấm đủ một lượt, mà bớt gần nửa số lần chạy thử.
     pool = candidates or [plan.stops]
-    heads = [head(c) for c in pool]
-    top = min(h for h, _ in heads)
-    ties = [(c, back) for c, (h, back) in zip(pool, heads, strict=True) if h == top]
-    best = min(ties, key=lambda t: (long_meal_issues(t[0]), t[1]))[0]
-    changed = best != plan.stops
-    plan.stops = best
-    return changed
+    known = [changes(c) for c in pool]
+    # Chạy thử cách ít đổi nhất trước. Đã có một cách không lỗi nào thì cách đổi nhiều hơn chắc
+    # chắn thua (0 lỗi là tốt nhất có thể): khỏi chạy thử. Kết quả y như chấm đủ mọi cách.
+    top: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
+    tied: list[tuple[int, int]] = []  # (vị trí trong pool, giờ về)
+    for i in sorted(range(len(pool)), key=known.__getitem__):
+        if top is not None and ((0, 0, 0), known[i]) > top:
+            break
+        faults, back = head(pool[i])
+        score = (faults, known[i])
+        if top is None or score < top:
+            top, tied = score, []
+        if score == top:
+            tied.append((i, back))
+    ties = [(pool[i], back) for i, back in sorted(tied)]
+    return min(ties, key=lambda t: (long_meal_issues(t[0]), t[1]))[0]
 
 
 def evening_after_dinner(plan: DayPlan, stops: list[Stop], places: dict[str, Place]) -> list[str]:
@@ -670,12 +719,13 @@ def _insertions(visits: list[str], meals: list[str]) -> list[list[str]]:
     return out
 
 
-def _slots(text_slots: list[str]) -> list[tuple[int, int]]:
+@lru_cache(maxsize=1024)
+def _slots(text_slots: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
     out = []
     for s in text_slots:
         a, b = s.split("–")
         out.append((to_minutes(a), to_minutes(b)))
-    return out
+    return tuple(out)
 
 
 # Kết quả chạy thử trong 1 lượt kiem_lich (cùng places, ma trận, khung ngày): đặt quán, sắp thứ
@@ -685,6 +735,31 @@ _RUNS: contextvars.ContextVar[dict[tuple, Run] | None] = contextvars.ContextVar(
     "_RUNS", default=None
 )
 MAX_CACHED_RUNS = 20_000
+MAX_CACHED_VISITS = 200_000
+# Một lần ghé: tới, bắt đầu, rời, phút đi, chờ, lỗi, chưa kiểm được (hai danh sách chỉ để đọc).
+Visit = tuple[int, int, int, int, int, list[str], list[str]]
+_VISITS: contextvars.ContextVar[dict[tuple, Visit] | None] = contextvars.ContextVar(
+    "_VISITS", default=None
+)
+# Như `_RUNS`, cho hai phép tính lặp nhiều nhất phía trên: cách đặt quán của một thứ tự chỗ
+# (`place_meals`) và chỗ nghỉ trưa gần một quán (`rest_spot`, quét mọi chỗ của điểm đến).
+_MEALS: contextvars.ContextVar[dict[tuple, tuple[str, ...]] | None] = contextvars.ContextVar(
+    "_MEALS", default=None
+)
+_SPOTS: contextvars.ContextVar[dict[tuple[str, str], tuple[str, int]] | None] = (
+    contextvars.ContextVar("_SPOTS", default=None)
+)
+
+
+async def _each(plans: Iterable[DayPlan], step: Callable[[DayPlan], int]) -> int:
+    """Cộng `step` của từng lịch (lần lượt), chạy ở luồng riêng: bước này toàn tính toán, để trên
+    event loop thì cả service đứng hàng chục giây — thanh tiến độ không nhúc nhích, /health không
+    trả lời, người khác chat cũng phải đợi. `to_thread` mang theo contextvars nên vẫn dùng chung
+    bộ nhớ (`_RUNS`…) của lượt kiem_lich này."""
+    total = 0
+    for plan in plans:
+        total += await asyncio.to_thread(step, plan)
+    return total
 
 
 def _copy_run(run: Run) -> Run:
@@ -741,8 +816,8 @@ def _simulate(
     thì không dời chỗ nào ra sau: sau đó không còn giờ, chỗ không kịp xong trước giờ bận là lỗi
     "chạm giờ bận" (bước bù chỗ không thêm, bước cắt bớt bỏ). Trước đây chỗ bị dời ra sau giờ bận
     rồi về 16:54 — chỉ 1 lỗi "về trễ" dù dời bao nhiêu chỗ, nên bước bù chỗ còn nhét thêm."""
-    blocked = _slots(window.blocked_slots)
-    meal_only = _slots(window.meal_only_slots)
+    blocked = _slots(tuple(window.blocked_slots))
+    meal_only = _slots(tuple(window.meal_only_slots))
     end = to_minutes(window.day_end)
     t = to_minutes(plan.leave_stay)
     prev = STAY
@@ -758,9 +833,35 @@ def _simulate(
     # phải đợi giờ hẹn), không coi là lệch giờ ăn.
     timed = [i for i, pid in enumerate(plan.stops) if places[pid].must and places[pid].must_time]
 
-    def visit(
-        k: int, pid: str, t: int, prev: str
-    ) -> tuple[int, int, int, int, int, list[str], list[str]]:
+    visits = _VISITS.get()
+    needs_key = tuple(required_needs)
+    size = len(plan.stops)
+
+    def visit(k: int, pid: str, t: int, prev: str) -> Visit:
+        """Như `_visit`, nhớ kết quả trong 1 lượt kiem_lich: các cách xếp chỉ khác nhau vài chỗ
+        nên cùng một chặng (chỗ, giờ rời chỗ trước, chỗ trước) lặp lại rất nhiều. Khoá phải gồm
+        MỌI thứ `_visit` đọc từ phần còn lại của lịch."""
+        if visits is None:
+            return _visit(k, pid, t, prev)
+        p = places[pid]
+        if p.kind == "meal":  # quán: đã ăn bữa nào, bữa trước lúc mấy giờ, có phải chỗ cuối
+            ctx = (frozenset(eaten), prev_meal, k == size - 1, any(i > k for i in timed))
+        else:  # chỗ buổi tối: phía sau còn chỗ ban ngày không
+            ctx = opens_late(p, plan.day) and only_evening_after(k)
+        key = (plan.day, pid, t, prev, long_stay, needs_key, ctx)
+        found = visits.get(key)
+        if found is None:
+            if len(visits) >= MAX_CACHED_VISITS:
+                visits.clear()
+            found = visits[key] = _visit(k, pid, t, prev)
+        return found
+
+    def only_evening_after(k: int) -> bool:
+        return all(
+            places[q].kind == "meal" or opens_late(places[q], plan.day) for q in plan.stops[k + 1 :]
+        )
+
+    def _visit(k: int, pid: str, t: int, prev: str) -> Visit:
         """Chỗ thứ k khi rời chỗ trước lúc `t` -> (tới, bắt đầu, rời, phút đi, chờ, lỗi, chưa
         kiểm). Không đổi trạng thái chung: chạy lại được sau khi chèn khung bận."""
         mine: list[str] = []
@@ -837,15 +938,11 @@ def _simulate(
         # Chỗ buổi tối (show, chợ đêm, bar… mở từ chiều muộn) đã xếp sau mọi chỗ chơi ban ngày:
         # khoảng trống trước đó là thời gian tự do (về nghỉ, dạo), không phải đứng chờ mở cửa.
         # Xếp giữa ngày (còn chỗ chơi ban ngày phía sau) thì vẫn là lỗi chờ.
-        evening = (
-            p.kind != "meal"
-            and opens_late(p, plan.day)
-            and all(
-                places[q].kind == "meal" or opens_late(places[q], plan.day)
-                for q in plan.stops[k + 1 :]
-            )
-        )
-        if not early and not evening and start - arrive - meal_wait > LONG_WAIT_MAX:
+        if (
+            not early
+            and start - arrive - meal_wait > LONG_WAIT_MAX
+            and not (p.kind != "meal" and opens_late(p, plan.day) and only_evening_after(k))
+        ):
             mine.append(
                 f"tới {p.name} lúc {hhmm(arrive)}, phải chờ {start - arrive} phút tới "
                 f"{hhmm(start)} mới vào được"
@@ -988,9 +1085,7 @@ def meal_time_issues(
                 f"{s.start - last_meal.start} phút (cần ≥ {MIN_MEAL_GAP} phút)"
             )
         last_meal = s
-        name = next(
-            (n for n, (a, b) in windows.items() if to_minutes(a) <= s.start <= to_minutes(b)), None
-        )
+        name = meal_of(s.start)
         if name is None and not (p.must and p.must_time):  # user tự hẹn giờ ăn thì theo user
             out.append(
                 f"{p.name} ăn lúc {hhmm(s.start)}, ngoài giờ ăn sáng {BREAKFAST[0]}–"
@@ -1182,11 +1277,12 @@ def meals_by_day(state: dict, places: dict[str, Place]) -> dict[int, list[str]]:
 
 
 async def kiem_lich(state: ItineraryState, ctx: Ctx) -> dict:
-    token = _RUNS.set({})
+    memos = [(var, var.set({})) for var in (_RUNS, _VISITS, _MEALS, _SPOTS)]
     try:
         return await _kiem_lich(state, ctx)
     finally:
-        _RUNS.reset(token)
+        for var, token in memos:
+            var.reset(token)
 
 
 async def _kiem_lich(state: ItineraryState, ctx: Ctx) -> dict:
@@ -1208,32 +1304,34 @@ async def _kiem_lich(state: ItineraryState, ctx: Ctx) -> dict:
             place_meals(p, places, matrix, windows[p.day], meals_by_day(state, places)[p.day])
     needs = profile.required_needs
     # Chỗ user chọn mà Planner bỏ sót: code chèn vào, không để lịch fail "thiếu chỗ bạn chọn".
-    musts = sum(
-        add_missing_musts(p, places, matrix, windows[p.day], required[p.day], spare[p.day], needs)
-        for p in plans.values()
+    musts = await _each(
+        plans.values(),
+        lambda p: add_missing_musts(
+            p, places, matrix, windows[p.day], required[p.day], spare[p.day], needs
+        ),
     )
     if musts:
         await ctx.log("kiem_lich", "finding", f"Chèn {musts} chỗ bạn chọn Planner bỏ sót")
     # Thứ tự chỗ chơi: code sắp lại cho ít ngồi xe (Planner hay xếp chạy qua lại), trước khi đặt
     # quán ăn để bữa ăn rơi đúng chỗ trên thứ tự mới.
-    shorter = sum(
-        reorder_visits(p, places, matrix, windows[p.day], spare[p.day], needs)
-        for p in plans.values()
+    shorter = await _each(
+        plans.values(),
+        lambda p: reorder_visits(p, places, matrix, windows[p.day], spare[p.day], needs),
     )
     if shorter:
         await ctx.log(
             "kiem_lich", "finding", f"Sắp lại thứ tự cho đỡ chạy qua lại ở {shorter} lịch"
         )
     # Quán ăn: code tự đặt vào khung trưa / tối (Planner hay xếp lệch giờ ăn).
-    moved = sum(
-        place_meals(p, places, matrix, windows[p.day], spare[p.day]) for p in plans.values()
+    moved = await _each(
+        plans.values(), lambda p: place_meals(p, places, matrix, windows[p.day], spare[p.day])
     )
     if moved:
         await ctx.log("kiem_lich", "finding", f"Đặt lại quán ăn cho đúng giờ ở {moved} lịch")
     # Quán thừa (2–4 bữa trong cùng giờ trưa…): mỗi khung giờ ăn giữ 1 quán. Rồi quán còn sai giờ
     # (ngoài giờ ăn, chờ mở cửa lâu) bỏ để chèn quán dự phòng đúng giờ.
-    extra_meals = 0
-    for p in plans.values():
+
+    def clean_meals(p: DayPlan) -> int:
         extra = drop_extra_meals(p, places, matrix, windows[p.day], needs)
         if extra:
             place_meals(p, places, matrix, windows[p.day], spare[p.day])
@@ -1243,7 +1341,9 @@ async def _kiem_lich(state: ItineraryState, ctx: Ctx) -> dict:
             # Quán dự phòng vẫn sai giờ thì bỏ hẳn (thiếu 1 bữa còn hơn ăn 15:00).
             drop_bad_meals(p, places, matrix, windows[p.day], needs)
         # Lượt cuối: đặt lại quán có thể chèn lại quán trùng giờ ăn / trùng món, bỏ lần nữa.
-        extra_meals += extra + bad + drop_extra_meals(p, places, matrix, windows[p.day], needs)
+        return extra + bad + drop_extra_meals(p, places, matrix, windows[p.day], needs)
+
+    extra_meals = await _each(plans.values(), clean_meals)
     if extra_meals:
         await ctx.log("kiem_lich", "finding", f"Bỏ {extra_meals} quán thừa / sai giờ ăn")
     # Ngày dài còn ít chỗ chơi (sau khi bỏ quán thừa): bù chỗ chơi của ngày.
@@ -1260,12 +1360,15 @@ async def _kiem_lich(state: ItineraryState, ctx: Ctx) -> dict:
     used_on: dict[int, set[str]] = {}
     for p in plans.values():
         used_on.setdefault(p.day, set()).update(p.stops)
-    filled = 0
-    for p in plans.values():
+
+    def fill(p: DayPlan) -> int:
         taken = set().union(*(s for d, s in used_on.items() if d != p.day))
         free = [v for v in day_visits.get(p.day, []) if v not in taken]
-        filled += fill_visits(p, places, matrix, windows[p.day], free, spare[p.day], needs)
+        n = fill_visits(p, places, matrix, windows[p.day], free, spare[p.day], needs)
         used_on[p.day].update(p.stops)
+        return n
+
+    filled = await _each(plans.values(), fill)
     if filled:
         await ctx.log("kiem_lich", "finding", f"Bù {filled} chỗ chơi cho ngày còn trống")
         # Bù chỗ có đặt lại quán: lọc lại quán sai giờ / trùng giờ ăn một lượt cuối.
@@ -1276,8 +1379,9 @@ async def _kiem_lich(state: ItineraryState, ctx: Ctx) -> dict:
                 place_meals(p, places, matrix, windows[p.day], spare[p.day])
                 drop_bad_meals(p, places, matrix, windows[p.day], needs)
     # Lịch nhồi quá nhiều chỗ (về trễ, chờ mở cửa lâu): code bỏ bớt chỗ chơi trước khi trả Planner.
-    trimmed = sum(
-        trim_visits(p, places, matrix, windows[p.day], spare[p.day], needs) for p in plans.values()
+    trimmed = await _each(
+        plans.values(),
+        lambda p: trim_visits(p, places, matrix, windows[p.day], spare[p.day], needs),
     )
     if trimmed:
         await ctx.log("kiem_lich", "finding", f"Bỏ bớt {trimmed} chỗ ở các lịch quá dài")

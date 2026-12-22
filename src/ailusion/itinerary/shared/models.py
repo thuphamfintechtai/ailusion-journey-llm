@@ -10,6 +10,7 @@ import operator
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from typing import Annotated, Any, TypedDict
 
 from pydantic import BaseModel, Field
@@ -36,6 +37,23 @@ CATEGORY_GROUPS: dict[str, tuple[str, ...]] = {
 # một loại thì luật "mỗi lịch / mỗi ngày 1 chỗ mỗi loại" và trần mỗi loại cả chuyến (`type_cap`)
 # chặn cả trăm chỗ khác hẳn nhau: Đà Lạt 5 ngày chỉ còn 1–3 chỗ chơi mỗi ngày.
 GENERIC_CATEGORIES = ("điểm thu hút khách du lịch", "tourist attraction")
+
+
+# Chữ thường hoá và nhóm loại chỉ phụ thuộc loại + tên, mà bước chạy thử hỏi lại hàng trăm nghìn
+# lần mỗi lộ trình: nhớ theo chữ, đổi tên / loại của chỗ thì tự tính lại.
+@lru_cache(maxsize=8192)
+def _place_text(category: str, name: str) -> str:
+    return unicodedata.normalize("NFC", f"{category} {name}").lower()
+
+
+@lru_cache(maxsize=8192)
+def _place_group(category: str, name: str) -> str:
+    cat = unicodedata.normalize("NFC", category).strip().lower()
+    text = cat if re.search(r"[^\W\d_]", cat) else _place_text(category, name)
+    for group, words in CATEGORY_GROUPS.items():
+        if any(w in text for w in words):
+            return group
+    return cat or _place_text(category, name)
 
 
 @dataclass
@@ -82,7 +100,7 @@ class Place:
     @property
     def text(self) -> str:
         # NFC: dữ liệu cũ trong checkpoint có thể còn chữ dạng tổ hợp (xem shared/tools.nfc).
-        return unicodedata.normalize("NFC", f"{self.category} {self.name}").lower()
+        return _place_text(self.category, self.name)
 
     @property
     def group(self) -> str:
@@ -90,12 +108,7 @@ class Place:
         trống / chỉ là mã số: "Chùa Cầu" loại "Điểm mốc lịch sử" là cây cầu, không phải chùa (tính
         là chùa thì bị luật mỗi ngày 1 chùa đẩy khỏi danh sách). Không thuộc nhóm nào thì là loại
         Google ghi."""
-        cat = unicodedata.normalize("NFC", self.category).strip().lower()
-        text = cat if re.search(r"[^\W\d_]", cat) else self.text
-        for name, words in CATEGORY_GROUPS.items():
-            if any(w in text for w in words):
-                return name
-        return cat or self.text
+        return _place_group(self.category, self.name)
 
     @property
     def typed(self) -> bool:
@@ -170,6 +183,7 @@ def _plain(text: str) -> str:
     return "".join(c for c in text if not unicodedata.combining(c))
 
 
+@lru_cache(maxsize=8192)
 def brand_key(name: str) -> tuple[str, ...]:
     """Các chữ thương hiệu của tên quán: bỏ địa chỉ / chi nhánh phía sau, bỏ dấu, bỏ chữ chung."""
     name = unicodedata.normalize("NFC", name).lower()
@@ -234,9 +248,14 @@ EVENING_OPEN = 16 * 60
 EVENING_WORDS = re.compile(r"chợ đêm|phố đi bộ|night market|walking street|\bbar\b|\bpub\b")
 
 
+@lru_cache(maxsize=8192)
+def _evening_name(text: str) -> bool:
+    return bool(EVENING_WORDS.search(text))
+
+
 def opens_late(p: Place, day: int) -> bool:
     span = p.hours.get(day)
-    return bool(span and span[0] >= EVENING_OPEN) or bool(EVENING_WORDS.search(p.text))
+    return bool(span and span[0] >= EVENING_OPEN) or _evening_name(p.text)
 
 
 @dataclass
